@@ -31,6 +31,17 @@ namespace esphome
     static const uint32_t ESPHOME_BALBOASPA_RESPONSE_TIMEOUT_MS = 10000;      // wait for a config / fault log response
     static const uint32_t ESPHOME_BALBOASPA_FILTERSETTINGS_REFRESH_MS = 300000; // re-request filter settings every 5 minutes
 
+    static const uint32_t ESPHOME_BALBOASPA_REGISTER_DELAY_MS = 5000; // lets other clients register first
+    static const uint32_t ESPHOME_BALBOASPA_REGISTER_WAIT_MAX_MS = 320000;      // longest wait while collisions repeat
+    static const uint32_t ESPHOME_BALBOASPA_REGISTER_POSTPONE_MAX_MS = 60000;   // longest delay for other clients
+    static const uint32_t ESPHOME_BALBOASPA_CHANNEL_STABLE_MS = 600000;         // a channel kept this long was fine
+    static const uint32_t ESPHOME_BALBOASPA_FOREIGN_ANSWERS_WINDOW_MS = 60000;
+    static const uint8_t ESPHOME_BALBOASPA_MAX_FOREIGN_ANSWERS = 5;   // answers by another client before the channel is given up
+
+    // Code in our channel request; the spa repeats it in the assignment
+    static const uint8_t CLIENT_CODE_1 = 0xF1;
+    static const uint8_t CLIENT_CODE_2 = 0x73;
+
 #define STRON "ON"
 #define STROFF "OFF"
 
@@ -113,6 +124,16 @@ namespace esphome
       uint8_t client_id_override = 0x00;
       bool use_client_id_override = false;
       uint32_t last_received_time = 0;
+      uint32_t register_after_time = 0;          // millis() from which a channel may be requested
+      uint32_t register_postpone_limit = 0;      // millis() up to which other clients may postpone that
+      uint32_t register_wait = ESPHOME_BALBOASPA_REGISTER_DELAY_MS; // next wait after a collision
+      uint32_t channel_accepted_time = 0;        // millis() of the last registration
+      bool register_delay_started = false;
+      bool has_tx_echo = false;                  // the hardware receives its own messages
+      uint8_t foreign_channel = 0;               // channel last assigned to another client
+      uint32_t foreign_channel_time = 0;
+      uint8_t foreign_answers = 0;               // answers on our channel that we did not send
+      uint32_t foreign_answers_time = 0;         // millis() from which those are counted
       float current_temp_baseline_c = NAN;  // last accepted current temperature
       float pending_current_temp_c = NAN;   // sudden jump waiting to settle
       uint32_t pending_current_temp_start = 0;
@@ -147,6 +168,11 @@ namespace esphome
       void update_sensors();
 
       uint8_t crc8(CircularBuffer<uint8_t, 100> &data, bool ignore_delimiter);
+      void handle_registration();
+      void start_register_wait(uint32_t wait);
+      void postpone_registration();
+      void accept_channel();
+      void detect_shared_channel();
       void ID_request();
       void ID_ack();
       void rs485_send();

@@ -1,5 +1,7 @@
 #include "balboaspa.h"
 
+#include <algorithm>
+
 namespace esphome
 {
     namespace balboa_spa
@@ -26,6 +28,8 @@ namespace esphome
                 ESP_LOGW(TAG, "No new message since %u Seconds! Mark as dead!", (unsigned int)((now - last_received_time) / 1000));
                 status_set_error(LOG_STR("No Communication with Balboa Mainboard!"));
                 client_id = 0;
+                register_wait = ESPHOME_BALBOASPA_REGISTER_DELAY_MS;
+                register_delay_started = false; // the spa may have been off; let others register first again
                 // Take the first reading after reconnecting as-is
                 current_temp_baseline_c = NAN;
                 pending_current_temp_c = NAN;
@@ -391,37 +395,15 @@ namespace esphome
                     return;
                 }
 
+                detect_shared_channel();
+
                 // Unregistered or yet in progress
                 if (client_id == 0)
                 {
                     ESP_LOGD(TAG, "Spa/node/id: %s", "Unregistered");
                     // if (input_queue[2] == 0xFE) print_msg(input_queue);
                     print_msg(input_queue);
-                    // FE BF 02:got new client ID
-                    if (input_queue[2] == 0xFE && input_queue[4] == 0x02)
-                    {
-                        if (use_client_id_override)
-                        {
-                            client_id = client_id_override;
-                            ESP_LOGD(TAG, "Spa/node/id: Using override ID: %d, acknowledging", client_id);
-                        }
-                        else
-                        {
-                            client_id = input_queue[5];
-                            if (client_id > 0x2F)
-                                client_id = 0x2F;
-                            ESP_LOGD(TAG, "Spa/node/id: Got ID: %d, acknowledging", client_id);
-                        }
-                        ID_ack();
-                        ESP_LOGD(TAG, "Spa/node/id: %d", client_id);
-                    }
-
-                    // FE BF 00:Any new clients?
-                    if (input_queue[2] == 0xFE && input_queue[4] == 0x00)
-                    {
-                        ESP_LOGD(TAG, "Spa/node/id: %s", "Requesting ID");
-                        ID_request();
-                    }
+                    handle_registration();
                 }
                 else if (input_queue[2] == client_id && input_queue[4] == 0x06)
                 { // we have an ID, do clever stuff
@@ -595,14 +577,139 @@ namespace esphome
             return crc_value ^ 0x02;
         }
 
+        // Starts the time to wait before asking for a channel.
+        void BalboaSpa::start_register_wait(uint32_t wait)
+        {
+            register_after_time = millis() + wait;
+            register_postpone_limit = register_after_time + ESPHOME_BALBOASPA_REGISTER_POSTPONE_MAX_MS;
+        }
+
+        // Waits a bit longer because another client registers. Never shortens the
+        // wait, and stops postponing at the limit so a chatty client cannot lock us out.
+        void BalboaSpa::postpone_registration()
+        {
+            uint32_t postponed = millis() + ESPHOME_BALBOASPA_REGISTER_DELAY_MS;
+            bool is_later = static_cast<int32_t>(postponed - register_after_time) > 0;
+            bool is_allowed = static_cast<int32_t>(register_postpone_limit - postponed) >= 0;
+            if (is_later && is_allowed)
+            {
+                register_after_time = postponed;
+            }
+        }
+
+        // Handles the channel messages while this client has no channel.
+        void BalboaSpa::handle_registration()
+        {
+            if (input_queue[2] != 0xFE)
+            {
+                return;
+            }
+
+            // Wait a moment after the first channel message: after a power cut the panel
+            // registers at the same time, and the spa then hands the same channel to both.
+            if (!register_delay_started)
+            {
+                register_delay_started = true;
+                start_register_wait(ESPHOME_BALBOASPA_REGISTER_DELAY_MS);
+            }
+
+            switch (input_queue[4])
+            {
+            case 0x00: // Any new clients?
+                if (static_cast<int32_t>(millis() - register_after_time) >= 0)
+                {
+                    ESP_LOGD(TAG, "Spa/node/id: %s", "Requesting ID");
+                    ID_request();
+                }
+                break;
+            case 0x01: // a client asks for a channel
+                if (input_queue[6] == CLIENT_CODE_1 && input_queue[7] == CLIENT_CODE_2)
+                {
+                    // This is our own request: the RS485 hardware echoes what it sends
+                    has_tx_echo = true;
+                    break;
+                }
+                postpone_registration(); // stay out of the way of the other client
+                break;
+            case 0x02: // a channel is assigned
+                accept_channel();
+                break;
+            }
+        }
+
+        // Takes the assigned channel when it answers our own request.
+        void BalboaSpa::accept_channel()
+        {
+            uint8_t channel = std::min<uint8_t>(input_queue[5], 0x2F);
+            bool is_ours = input_queue[6] == CLIENT_CODE_1 && input_queue[7] == CLIENT_CODE_2;
+            if (!is_ours)
+            {
+                foreign_channel = channel;
+                foreign_channel_time = millis();
+                postpone_registration();
+                ESP_LOGD(TAG, "Spa/node/id: channel %d is for another client", channel);
+                return;
+            }
+            if (channel == foreign_channel && foreign_channel != 0 && millis() - foreign_channel_time < ESPHOME_BALBOASPA_REGISTER_DELAY_MS)
+            {
+                postpone_registration();
+                ESP_LOGW(TAG, "Channel %d was just given to another client, asking again", channel);
+                return;
+            }
+
+            client_id = use_client_id_override ? client_id_override : channel;
+            foreign_answers = 0;
+            ID_ack();
+            channel_accepted_time = millis();
+            ESP_LOGD(TAG, "Spa/node/id: %d", client_id);
+        }
+
+        // Gives up the channel when another client answers on it. Our own messages are
+        // not received, so every client answer on our channel is somebody
+        // else's. Hardware that echoes them is left alone.
+        void BalboaSpa::detect_shared_channel()
+        {
+            bool is_client_answer = input_queue[4] == 0x07 || input_queue[4] == 0x11;
+            if (client_id == 0 || use_client_id_override || has_tx_echo || input_queue[2] != client_id || !is_client_answer)
+            {
+                return;
+            }
+            // A real collision gives many answers per minute, so forget a few stray ones
+            if (millis() - foreign_answers_time >= ESPHOME_BALBOASPA_FOREIGN_ANSWERS_WINDOW_MS)
+            {
+                foreign_answers = 0;
+                foreign_answers_time = millis();
+            }
+            foreign_answers++;
+            if (foreign_answers < ESPHOME_BALBOASPA_MAX_FOREIGN_ANSWERS)
+            {
+                return;
+            }
+            ESP_LOGW(TAG, "Another client uses channel %d, registering again", client_id);
+            foreign_answers = 0;
+            client_id = 0;
+            // Every registration takes another channel, so wait longer while collisions repeat
+            if (millis() - channel_accepted_time >= ESPHOME_BALBOASPA_CHANNEL_STABLE_MS)
+            {
+                register_wait = ESPHOME_BALBOASPA_REGISTER_DELAY_MS;
+            }
+            start_register_wait(register_wait);
+            register_wait = std::min<uint32_t>(register_wait * 2, ESPHOME_BALBOASPA_REGISTER_WAIT_MAX_MS);
+            send_command = 0x00; // an old toggle must not fire on the new channel
+            if (filtersettings_request_status == 1)
+            {
+                filtersettings_request_status = 0; // the answer was lost with the channel, and this request has no timeout
+            }
+        }
+
         void BalboaSpa::ID_request()
         {
             output_queue.push(0xFE);
             output_queue.push(0xBF);
             output_queue.push(0x01);
             output_queue.push(0x02);
-            output_queue.push(0xF1);
-            output_queue.push(0x73);
+            output_queue.push(CLIENT_CODE_1);
+            output_queue.push(CLIENT_CODE_2);
 
             rs485_send();
         }
